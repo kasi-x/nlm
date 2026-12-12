@@ -120,10 +120,10 @@ func pathsFor(home string) paths {
 	}
 }
 
-// newMode distinguishes a fresh investigation (nlmx-new, nlmx --new) from the
+// newMode distinguishes a fresh investigation (nnlmx, nlmx --new) from the
 // default reuse mode, where continuing a past conversation is allowed.
 func newMode(argv0 string, args []string) (bool, []string) {
-	fresh := filepath.Base(argv0) == "nlmx-new"
+	fresh := filepath.Base(argv0) == "nnlmx"
 	if len(args) > 0 && args[0] == "--new" {
 		fresh = true
 		args = args[1:]
@@ -139,7 +139,7 @@ func usageText(fresh bool) string {
 	return fmt.Sprintf(`nlmx — multi-account NotebookLM wrapper (mode: %s)
 
   nlmx <nlm args…>        reuse: saved conversations are continued
-  nlmx-new <nlm args…>    fresh: saved conversation ids are dropped
+  nnlmx <nlm args…>       fresh: saved conversation ids are dropped
                           (same as: nlmx --new <nlm args…>)
 
   nlmx account [show|set <acct>|reset|list|default <acct>]
@@ -602,7 +602,7 @@ func childBinary() string {
 func childArgs(args []string, fresh bool) []string {
 	out := append([]string{}, args...)
 	if fresh && len(out) >= 3 && out[0] == "chat" && isUUID(out[2]) {
-		// nlmx-new never continues a saved conversation: drop the
+		// nnlmx never continues a saved conversation: drop the
 		// "<notebook-id> <conversation-id>" continuation operand.
 		out = append(out[:2], out[3:]...)
 	}

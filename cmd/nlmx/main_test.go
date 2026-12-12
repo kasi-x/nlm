@@ -186,7 +186,7 @@ func TestNewMode(t *testing.T) {
 		rest  []string
 	}{
 		{name: "plain nlmx", argv0: "nlmx", args: []string{"chat", "nb"}, want: false, rest: []string{"chat", "nb"}},
-		{name: "nlmx-new command", argv0: "/usr/local/bin/nlmx-new", args: []string{"chat", "nb"}, want: true, rest: []string{"chat", "nb"}},
+		{name: "nnlmx command", argv0: "/usr/local/bin/nnlmx", args: []string{"chat", "nb"}, want: true, rest: []string{"chat", "nb"}},
 		{name: "explicit flag", argv0: "nlmx", args: []string{"--new", "chat", "nb"}, want: true, rest: []string{"chat", "nb"}},
 		{name: "flag without command", argv0: "nlmx", args: []string{"--new"}, want: true, rest: []string{}},
 	}
@@ -884,7 +884,7 @@ func TestUsageTextMode(t *testing.T) {
 	if !strings.Contains(reuse, "mode: reuse") || !strings.Contains(fresh, "mode: new") {
 		t.Fatalf("usageText modes = %q / %q", reuse, fresh)
 	}
-	for _, want := range []string{"nlmx-new", "nlmx db", "nlmx account", "NLMX_DB"} {
+	for _, want := range []string{"nnlmx", "nlmx db", "nlmx account", "NLMX_DB"} {
 		if !strings.Contains(reuse, want) {
 			t.Fatalf("usageText missing %q:\n%s", want, reuse)
 		}
