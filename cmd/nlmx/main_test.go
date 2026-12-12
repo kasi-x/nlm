@@ -151,21 +151,50 @@ func TestClassify(t *testing.T) {
 }
 
 func TestChildArgs(t *testing.T) {
+	conversation := "01234567-89ab-cdef-0123-456789abcdef"
 	tests := []struct {
-		name string
-		args []string
-		want []string
+		name  string
+		args  []string
+		fresh bool
+		want  []string
 	}{
 		{name: "inject web", args: []string{"generate-chat", "hello"}, want: []string{"generate-chat", "hello", "--web"}},
 		{name: "existing web", args: []string{"generate-chat", "--web", "hello"}, want: []string{"generate-chat", "--web", "hello"}},
 		{name: "existing web value", args: []string{"generate-chat", "--web=false"}, want: []string{"generate-chat", "--web=false"}},
 		{name: "other command", args: []string{"chat", "list"}, want: []string{"chat", "list"}},
 		{name: "no args", args: nil, want: []string{}},
+		{name: "reuse keeps conversation operand", args: []string{"chat", "nb", conversation, "why"}, want: []string{"chat", "nb", conversation, "why"}},
+		{name: "fresh drops conversation operand", args: []string{"chat", "nb", conversation, "why"}, fresh: true, want: []string{"chat", "nb", "why"}},
+		{name: "fresh keeps prompt operand", args: []string{"chat", "nb", "why"}, fresh: true, want: []string{"chat", "nb", "why"}},
+		{name: "fresh leaves other commands alone", args: []string{"generate-chat", "nb", "why"}, fresh: true, want: []string{"generate-chat", "nb", "why", "--web"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := childArgs(tc.args); !slices.Equal(got, tc.want) {
-				t.Fatalf("childArgs(%v) = %v, want %v", tc.args, got, tc.want)
+			if got := childArgs(tc.args, tc.fresh); !slices.Equal(got, tc.want) {
+				t.Fatalf("childArgs(%v, %v) = %v, want %v", tc.args, tc.fresh, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNewMode(t *testing.T) {
+	tests := []struct {
+		name  string
+		argv0 string
+		args  []string
+		want  bool
+		rest  []string
+	}{
+		{name: "plain nlmx", argv0: "nlmx", args: []string{"chat", "nb"}, want: false, rest: []string{"chat", "nb"}},
+		{name: "nlmx-new command", argv0: "/usr/local/bin/nlmx-new", args: []string{"chat", "nb"}, want: true, rest: []string{"chat", "nb"}},
+		{name: "explicit flag", argv0: "nlmx", args: []string{"--new", "chat", "nb"}, want: true, rest: []string{"chat", "nb"}},
+		{name: "flag without command", argv0: "nlmx", args: []string{"--new"}, want: true, rest: []string{}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fresh, rest := newMode(tc.argv0, tc.args)
+			if fresh != tc.want || !slices.Equal(rest, tc.rest) {
+				t.Fatalf("newMode(%q, %v) = %v, %v", tc.argv0, tc.args, fresh, rest)
 			}
 		})
 	}
@@ -303,57 +332,67 @@ func TestChoose(t *testing.T) {
 	}
 }
 
-func TestLoadState(t *testing.T) {
+func TestReadLegacyState(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "affinity.json")
 	writeFile(t, path, `{"affinity":{"k":"ano"},"usage":{"ano":2},"rotation":1,"extra":true}`, 0600)
-	st := loadState(path, []string{"iida", "ano"})
+	st := readLegacyState(path, []string{"iida", "ano"})
 	if st.Affinity["k"] != "ano" || st.Usage["ano"] != 2 || st.Rotation != 1 {
-		t.Fatalf("loadState() = %+v", st)
+		t.Fatalf("readLegacyState() = %+v", st)
 	}
 	if st.Usage["iida"] != 0 {
 		t.Fatalf("missing account usage = %d, want 0", st.Usage["iida"])
 	}
 	writeFile(t, path, `{broken`, 0600)
-	if got := loadState(path, []string{"iida"}); len(got.Affinity) != 0 || len(got.Usage) == 0 || got.Rotation != 0 {
+	if got := readLegacyState(path, []string{"iida"}); len(got.Affinity) != 0 || len(got.Usage) == 0 || got.Rotation != 0 {
 		t.Fatalf("invalid state = %+v", got)
 	}
 }
 
-func TestSaveStateAndRepoConfig(t *testing.T) {
-	dir := t.TempDir()
-	statePath := filepath.Join(dir, "affinity.json")
-	if err := saveState(statePath, testState(map[string]int{"iida": 1}, nil, 2)); err != nil {
+func TestStoreRoundTrip(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("NLMX_DB", "")
+	p := pathsFor(home)
+	s, _, _, err := openState(p, []string{"iida", "ano", "saitama"}, true)
+	if err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(statePath)
+	st := testState(map[string]int{"iida": 1}, map[string]string{"k": "ano"}, 2)
+	cfg := repoConfig{
+		Default: "iida",
+		Repos:   map[string]string{"/repo": "ano"},
+		Extra:   map[string]json.RawMessage{"custom": json.RawMessage(`{"x":1}`)},
+	}
+	if err := s.save(st, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(p.DB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if info.Mode().Perm() != 0600 {
-		t.Fatalf("state mode = %o, want 600", info.Mode().Perm())
+		t.Fatalf("db mode = %o, want 600", info.Mode().Perm())
 	}
 
-	cfgPath := filepath.Join(dir, "repo-accounts.json")
-	writeFile(t, cfgPath, `{"default":"iida","repos":{},"custom":{"x":1}}`, 0600)
-	cfg, changed, err := loadRepoConfig(cfgPath, []string{"iida", "ano"}, "iida", false)
+	s, got, gotCfg, err := openState(p, []string{"iida", "ano", "saitama"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if changed {
-		t.Fatal("valid config reported as changed")
+	defer s.Close()
+	if got.Usage["iida"] != 1 || got.Usage["ano"] != 0 || got.Rotation != 2 {
+		t.Fatalf("state = %+v", got)
 	}
-	if err := saveRepoConfig(cfgPath, cfg); err != nil {
-		t.Fatal(err)
+	if got.Affinity["k"] != "ano" {
+		t.Fatalf("affinity = %v", got.Affinity)
 	}
-	if got := readFile(t, cfgPath); !strings.Contains(got, `"custom"`) || !strings.Contains(got, `"x": 1`) {
-		t.Fatalf("unknown key lost: %s", got)
+	if gotCfg.Default != "iida" || gotCfg.Repos["/repo"] != "ano" {
+		t.Fatalf("repo config = %+v", gotCfg)
 	}
-	cfgInfo, err := os.Stat(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfgInfo.Mode().Perm() != 0600 {
-		t.Fatalf("repo config mode = %o, want 600", cfgInfo.Mode().Perm())
+	var custom map[string]int
+	if err := json.Unmarshal(gotCfg.Extra["custom"], &custom); err != nil || custom["x"] != 1 {
+		t.Fatalf("unknown key lost: %s (%v)", gotCfg.Extra["custom"], err)
 	}
 }
 
@@ -372,6 +411,7 @@ func setupHarness(t *testing.T, childScript string) (home, childLog string) {
 	t.Setenv("NLMX_TEST_OUT", childLog)
 	t.Setenv("PATH", binDir)
 	t.Setenv("NLMX_PREFERRED", "")
+	t.Setenv("NLMX_DB", "")
 	t.Setenv("GX", "")
 	for _, env := range []string{"NLM_AUTH_TOKEN", "NLM_COOKIES", "NLM_AUTHUSER"} {
 		t.Setenv(env, "")
@@ -400,21 +440,28 @@ func childLines(t *testing.T, path string) []string {
 	return strings.Split(text, "\n")
 }
 
-func readState(t *testing.T, home string) state {
+func readStore(t *testing.T, home string) (state, repoConfig) {
 	t.Helper()
-	var st state
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(home, ".nlm", "affinity.json"))), &st); err != nil {
+	p := pathsFor(home)
+	s, st, cfg, err := openState(p, []string{"iida", "ano", "saitama"}, false)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if s != nil {
+		defer s.Close()
+	}
+	return st, cfg
+}
+
+func readState(t *testing.T, home string) state {
+	t.Helper()
+	st, _ := readStore(t, home)
 	return st
 }
 
-func readRepoJSON(t *testing.T, home string) map[string]any {
+func readRepoConfig(t *testing.T, home string) repoConfig {
 	t.Helper()
-	var cfg map[string]any
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(home, ".config", "gx", "repo-accounts.json"))), &cfg); err != nil {
-		t.Fatal(err)
-	}
+	_, cfg := readStore(t, home)
 	return cfg
 }
 
@@ -452,12 +499,11 @@ func TestIntegrationSuccessUpdatesStateAndEnv(t *testing.T) {
 	if st.Usage["saitama"] != 1 || st.Affinity[key] != "saitama" || st.Rotation != 1 {
 		t.Fatalf("state = %+v (key %q)", st, key)
 	}
-	repos, ok := readRepoJSON(t, home)["repos"].(map[string]any)
-	if !ok || repos[cwd] != "saitama" {
-		t.Fatalf("repo config = %v", readRepoJSON(t, home))
+	if cfg := readRepoConfig(t, home); cfg.Repos[cwd] != "saitama" {
+		t.Fatalf("repo config = %+v", cfg)
 	}
 	memo := memoText(t, home)
-	for _, want := range []string{"account=saitama", "source=default", "argc=2", "attempts=[saitama:rc=0:-]", "result=ok"} {
+	for _, want := range []string{"account=saitama", "source=default", "mode=reuse", "argc=2", "attempts=[saitama:rc=0:-]", "result=ok"} {
 		if !strings.Contains(memo, want) {
 			t.Errorf("memo missing %q: %s", want, memo)
 		}
@@ -498,9 +544,8 @@ func TestIntegrationFailoverOnAuthFailure(t *testing.T) {
 	if st.Usage["iida"] != 1 || st.Usage["saitama"] != 0 || st.Affinity[key] != "iida" || st.Rotation != 1 {
 		t.Fatalf("state = %+v (key %q)", st, key)
 	}
-	repos := readRepoJSON(t, home)["repos"].(map[string]any)
-	if repos[cwd] != "saitama" {
-		t.Fatalf("repo mapping = %v, want saitama", repos[cwd])
+	if cfg := readRepoConfig(t, home); cfg.Repos[cwd] != "saitama" {
+		t.Fatalf("repo mapping = %v, want saitama", cfg.Repos[cwd])
 	}
 	memo := memoText(t, home)
 	if !strings.Contains(memo, "attempts=[saitama:rc=3:auth,iida:rc=0:-]") || !strings.Contains(memo, "result=ok") {
@@ -555,10 +600,13 @@ func TestIntegrationAccountShowIsReadOnly(t *testing.T) {
 	}
 	cfg := readFile(t, filepath.Join(home, ".config", "gx", "repo-accounts.json"))
 	if cfg != `{"default":"iida","repos":{},"extra":1}` {
-		t.Fatalf("config rewritten: %s", cfg)
+		t.Fatalf("legacy config rewritten: %s", cfg)
 	}
-	if _, err := os.Stat(filepath.Join(home, ".nlm", "affinity.json")); !os.IsNotExist(err) {
-		t.Fatalf("state created by read-only command: %v", err)
+	if _, err := os.Stat(pathsFor(home).DB); !os.IsNotExist(err) {
+		t.Fatalf("database created by read-only command: %v", err)
+	}
+	if got := readRepoConfig(t, home); got.Default != "iida" {
+		t.Fatalf("legacy default not honoured: %+v", got)
 	}
 }
 
@@ -634,7 +682,7 @@ func TestIntegrationUsageErrorNeverFailsOver(t *testing.T) {
 	if !strings.Contains(memo, "attempts=[saitama:rc=2:-]") || !strings.Contains(memo, "result=fail") {
 		t.Fatalf("memo = %s", memo)
 	}
-	if _, err := os.Stat(filepath.Join(home, ".nlm", "affinity.json")); err != nil {
+	if _, err := os.Stat(pathsFor(home).DB); err != nil {
 		t.Fatalf("state not saved: %v", err)
 	}
 }
@@ -660,10 +708,10 @@ func TestIntegrationListAndLogin(t *testing.T) {
 		t.Fatalf("gx invocations = %v, want %v", got, want)
 	}
 	memo := memoText(t, home)
-	if !strings.Contains(memo, "source=list argc=0") || !strings.Contains(memo, "source=auth argc=1") {
+	if !strings.Contains(memo, "source=list mode=reuse argc=0") || !strings.Contains(memo, "source=auth mode=reuse argc=1") {
 		t.Fatalf("memo = %s", memo)
 	}
-	if _, err := os.Stat(filepath.Join(home, ".nlm", "affinity.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(pathsFor(home).DB); !os.IsNotExist(err) {
 		t.Fatalf("state created by list/login: %v", err)
 	}
 }
@@ -676,23 +724,26 @@ func TestIntegrationAccountMutations(t *testing.T) {
 	if rc := run([]string{"account", "set", "iida"}); rc != 0 {
 		t.Fatalf("set = %d, want 0", rc)
 	}
-	repos := readRepoJSON(t, home)["repos"].(map[string]any)
-	if repos[cwd] != "iida" {
-		t.Fatalf("set mapping = %v", repos[cwd])
+	cfg := readRepoConfig(t, home)
+	if cfg.Repos[cwd] != "iida" {
+		t.Fatalf("set mapping = %v", cfg.Repos[cwd])
 	}
 	if rc := run([]string{"account", "default", "ano"}); rc != 0 {
 		t.Fatalf("default = %d, want 0", rc)
 	}
-	cfg := readRepoJSON(t, home)
-	if cfg["default"] != "ano" {
-		t.Fatalf("default = %v", cfg["default"])
+	cfg = readRepoConfig(t, home)
+	if cfg.Default != "ano" {
+		t.Fatalf("default = %v", cfg.Default)
 	}
 	if rc := run([]string{"account", "reset"}); rc != 0 {
 		t.Fatalf("reset = %d, want 0", rc)
 	}
-	repos = readRepoJSON(t, home)["repos"].(map[string]any)
-	if _, ok := repos[cwd]; ok {
-		t.Fatalf("reset left mapping: %v", repos)
+	cfg = readRepoConfig(t, home)
+	if _, ok := cfg.Repos[cwd]; ok {
+		t.Fatalf("reset left mapping: %v", cfg.Repos)
+	}
+	if _, ok := cfg.Extra["extra"]; !ok {
+		t.Fatalf("unknown legacy key not migrated: %v", cfg.Extra)
 	}
 	if rc := run([]string{"account", "set", "nope"}); rc != 2 {
 		t.Fatalf("invalid set = %d, want 2", rc)
@@ -700,8 +751,8 @@ func TestIntegrationAccountMutations(t *testing.T) {
 	if rc := run([]string{"account", "bogus"}); rc != 2 {
 		t.Fatalf("unknown action = %d, want 2", rc)
 	}
-	if got := readFile(t, cfgPath); !strings.Contains(got, `"extra": true`) {
-		t.Fatalf("unknown key lost: %s", got)
+	if got := readFile(t, cfgPath); !strings.Contains(got, `"extra":true`) {
+		t.Fatalf("legacy config rewritten: %s", got)
 	}
 }
 
@@ -720,5 +771,110 @@ func TestIntegrationMissingCredentialsFailOver(t *testing.T) {
 	memo := memoText(t, home)
 	if !strings.Contains(memo, "attempts=[saitama:rc=3:auth,iida:rc=0:-]") {
 		t.Fatalf("memo = %s", memo)
+	}
+}
+
+func TestIntegrationMigratesLegacyJSONOnce(t *testing.T) {
+	home, _ := setupHarness(t, recordChild)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(home, ".nlm", "affinity.json")
+	repoPath := filepath.Join(home, ".config", "gx", "repo-accounts.json")
+	writeFile(t, statePath, `{"affinity":{"legacykey000000":"ano"},"usage":{"ano":4},"rotation":2}`, 0600)
+	writeFile(t, repoPath, `{"default":"iida","repos":{"`+cwd+`":"ano"},"custom":{"x":1}}`, 0600)
+	beforeState, beforeRepo := readFile(t, statePath), readFile(t, repoPath)
+
+	if rc := run([]string{"chat", "list"}); rc != 0 {
+		t.Fatalf("run() = %d, want 0", rc)
+	}
+	st, cfg := readStore(t, home)
+	if st.Affinity["legacykey000000"] != "ano" {
+		t.Fatalf("legacy affinity not imported: %v", st.Affinity)
+	}
+	if st.Usage["ano"] != 5 {
+		t.Fatalf("imported usage not updated: %v", st.Usage)
+	}
+	if st.Rotation != 2 {
+		t.Fatalf("rotation = %d, want imported 2", st.Rotation)
+	}
+	if cfg.Default != "iida" || cfg.Repos[cwd] != "ano" {
+		t.Fatalf("imported repo config = %+v", cfg)
+	}
+	if _, ok := cfg.Extra["custom"]; !ok {
+		t.Fatalf("unknown legacy key not imported: %v", cfg.Extra)
+	}
+	if got := readFile(t, statePath); got != beforeState {
+		t.Fatalf("legacy state rewritten: %s", got)
+	}
+	if got := readFile(t, repoPath); got != beforeRepo {
+		t.Fatalf("legacy repo config rewritten: %s", got)
+	}
+
+	// After the import the database is authoritative: later JSON edits are
+	// ignored, so a half-migrated machine cannot flip accounts back.
+	writeFile(t, statePath, `{"affinity":{"legacykey000000":"iida"},"usage":{"iida":9},"rotation":0}`, 0600)
+	if rc := run([]string{"chat", "list"}); rc != 0 {
+		t.Fatalf("second run() = %d, want 0", rc)
+	}
+	st, _ = readStore(t, home)
+	if st.Affinity["legacykey000000"] != "ano" || st.Usage["ano"] != 6 {
+		t.Fatalf("database did not stay authoritative: %+v", st)
+	}
+}
+
+const modeChild = `#!/bin/sh
+printf '%s|%s\n' "$NLMX_MODE" "$*" >> "$NLMX_TEST_OUT"
+exit 0
+`
+
+func TestIntegrationNewModeDropsSavedConversation(t *testing.T) {
+	home, childLog := setupHarness(t, modeChild)
+	conversation := "01234567-89ab-cdef-0123-456789abcdef"
+	if rc := runMode([]string{"chat", "nb", conversation, "why"}, true); rc != 0 {
+		t.Fatalf("runMode() = %d, want 0", rc)
+	}
+	want := []string{"new|chat nb why"}
+	if got := childLines(t, childLog); !slices.Equal(got, want) {
+		t.Fatalf("child invocations = %v, want %v", got, want)
+	}
+	if memo := memoText(t, home); !strings.Contains(memo, "mode=new") {
+		t.Fatalf("memo missing new mode: %s", memo)
+	}
+}
+
+func TestIntegrationReuseModeKeepsSavedConversation(t *testing.T) {
+	home, childLog := setupHarness(t, modeChild)
+	conversation := "01234567-89ab-cdef-0123-456789abcdef"
+	if rc := runMode([]string{"chat", "nb", conversation, "why"}, false); rc != 0 {
+		t.Fatalf("runMode() = %d, want 0", rc)
+	}
+	want := []string{"reuse|chat nb " + conversation + " why"}
+	if got := childLines(t, childLog); !slices.Equal(got, want) {
+		t.Fatalf("child invocations = %v, want %v", got, want)
+	}
+	if memo := memoText(t, home); !strings.Contains(memo, "mode=reuse") {
+		t.Fatalf("memo missing reuse mode: %s", memo)
+	}
+}
+
+func TestIntegrationDBCommand(t *testing.T) {
+	home, _ := setupHarness(t, recordChild)
+	p := pathsFor(home)
+	if rc := run([]string{"db", "path"}); rc != 0 {
+		t.Fatalf("db path = %d, want 0", rc)
+	}
+	if _, err := os.Stat(p.DB); !os.IsNotExist(err) {
+		t.Fatalf("db path created the database: %v", err)
+	}
+	if rc := run([]string{"db", "check"}); rc != 0 {
+		t.Fatalf("db check = %d, want 0", rc)
+	}
+	if _, err := os.Stat(p.DB); err != nil {
+		t.Fatalf("db check did not create a readable database: %v", err)
+	}
+	if rc := run([]string{"db", "bogus"}); rc != 2 {
+		t.Fatalf("db bogus = %d, want 2", rc)
 	}
 }

@@ -98,20 +98,37 @@ type choice struct {
 }
 
 type paths struct {
-	State    string
-	RepoJSON string
-	LogDir   string
-	Accounts string
+	DB          string
+	LegacyState string
+	LegacyRepo  string
+	LogDir      string
+	Accounts    string
 }
 
 func pathsFor(home string) paths {
 	nlmDir := filepath.Join(home, ".nlm")
-	return paths{
-		State:    filepath.Join(nlmDir, "affinity.json"),
-		RepoJSON: filepath.Join(home, ".config", "gx", "repo-accounts.json"),
-		LogDir:   filepath.Join(nlmDir, "logs"),
-		Accounts: filepath.Join(home, ".config", "gx", "accounts.json"),
+	db := os.Getenv("NLMX_DB")
+	if db == "" {
+		db = filepath.Join(nlmDir, "nlmx.db")
 	}
+	return paths{
+		DB:          db,
+		LegacyState: filepath.Join(nlmDir, "affinity.json"),
+		LegacyRepo:  filepath.Join(home, ".config", "gx", "repo-accounts.json"),
+		LogDir:      filepath.Join(nlmDir, "logs"),
+		Accounts:    filepath.Join(home, ".config", "gx", "accounts.json"),
+	}
+}
+
+// newMode distinguishes a fresh investigation (nlmx-new, nlmx --new) from the
+// default reuse mode, where continuing a past conversation is allowed.
+func newMode(argv0 string, args []string) (bool, []string) {
+	fresh := filepath.Base(argv0) == "nlmx-new"
+	if len(args) > 0 && args[0] == "--new" {
+		fresh = true
+		args = args[1:]
+	}
+	return fresh, args
 }
 
 func main() {
@@ -119,6 +136,11 @@ func main() {
 }
 
 func run(args []string) int {
+	fresh, args := newMode(os.Args[0], args)
+	return runMode(args, fresh)
+}
+
+func runMode(args []string, fresh bool) int {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "nlmx: home directory: %v\n", err)
@@ -143,12 +165,14 @@ func run(args []string) int {
 			return cmdLog(args[1:], p.LogDir)
 		case "usage":
 			return cmdUsage(args[1:], accounts, accountSet)
+		case "db":
+			return cmdDB(args[1:], p, accounts)
 		}
 	}
 
 	root := repoRoot(cwd)
 	if len(args) == 0 {
-		logMemo(p.LogDir, root, "-", "list", nil, "-", true, 0)
+		logMemo(p.LogDir, root, "-", "list", nil, "-", true, false, 0)
 		return runGX("list")
 	}
 	if args[0] == "login" || args[0] == "auth" {
@@ -160,31 +184,18 @@ func run(args []string) int {
 		for _, acct := range targets {
 			attempts = append(attempts, attempt{Account: acct, RC: runGX("nlm", "login", acct)})
 		}
-		logMemo(p.LogDir, root, "-", "auth", attempts, "-", true, len(args))
+		logMemo(p.LogDir, root, "-", "auth", attempts, "-", true, false, len(args))
 		return 0
 	}
 
-	def := defaultAccount(accounts)
-	cfg, changed, err := loadRepoConfig(p.RepoJSON, accounts, def, true)
+	s, st, cfg, err := openState(p, accounts, true)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "nlmx: save repo config: %v\n", err)
+		fmt.Fprintf(os.Stderr, "nlmx: open state: %v\n", err)
 		return 1
 	}
-	if changed {
-		if err := saveRepoConfig(p.RepoJSON, cfg); err != nil {
-			fmt.Fprintf(os.Stderr, "nlmx: save repo config: %v\n", err)
-			return 1
-		}
-	}
-	st := loadState(p.State, accounts)
+	defer s.Close()
 	preferred := preferredOverride(accountSet)
 	c := choose(&st, cwd, args, &cfg, root, accounts, accountSet, preferred)
-	if c.Source == "default" {
-		if err := saveRepoConfig(p.RepoJSON, cfg); err != nil {
-			fmt.Fprintf(os.Stderr, "nlmx: save repo config: %v\n", err)
-			return 1
-		}
-	}
 
 	bin := childBinary()
 	candidates := []string{c.Account}
@@ -219,7 +230,7 @@ func run(args []string) int {
 				continue
 			}
 		}
-		rc, output := runChild(bin, args, creds, cand)
+		rc, output := runChild(bin, args, creds, cand, fresh)
 		cl := ""
 		if rc != 0 {
 			cl = classify(rc, output)
@@ -227,11 +238,11 @@ func run(args []string) int {
 		attempts = append(attempts, attempt{Account: cand, RC: rc, Class: cl})
 		switch {
 		case rc == 0:
-			return finishSuccess(p, st, c, root, cand, attempts, "-", len(args))
+			return finishSuccess(s, p, st, cfg, c, root, cand, attempts, "-", fresh, len(args))
 		case cl == "":
 			fmt.Fprintf(os.Stderr, "nlmx: %s: unclassified error rc=%d\n", cand, rc)
-			saveStateQuiet(p.State, st)
-			logMemo(p.LogDir, root, c.Account, c.Source, attempts, "-", false, len(args))
+			saveStateQuiet(s, st, cfg)
+			logMemo(p.LogDir, root, c.Account, c.Source, attempts, "-", false, fresh, len(args))
 			return rc
 		}
 	}
@@ -250,31 +261,31 @@ func run(args []string) int {
 			if err != nil || creds.AuthToken == "" || creds.Cookies == "" {
 				attempts = append(attempts, attempt{Account: c.Account, RC: 3, Class: "auth"})
 			} else {
-				rc, output := runChild(bin, args, creds, c.Account)
+				rc, output := runChild(bin, args, creds, c.Account, fresh)
 				cl := ""
 				if rc != 0 {
 					cl = classify(rc, output)
 				}
 				attempts = append(attempts, attempt{Account: c.Account, RC: rc, Class: cl})
 				if rc == 0 {
-					return finishSuccess(p, st, c, root, c.Account, attempts, refresh, len(args))
+					return finishSuccess(s, p, st, cfg, c, root, c.Account, attempts, refresh, fresh, len(args))
 				}
 			}
 		}
 	}
-	saveStateQuiet(p.State, st)
-	logMemo(p.LogDir, root, c.Account, c.Source, attempts, refresh, false, len(args))
+	saveStateQuiet(s, st, cfg)
+	logMemo(p.LogDir, root, c.Account, c.Source, attempts, refresh, false, fresh, len(args))
 	return 1
 }
 
-func finishSuccess(p paths, st state, c choice, root, acct string, attempts []attempt, refresh string, argc int) int {
+func finishSuccess(s *store, p paths, st state, cfg repoConfig, c choice, root, acct string, attempts []attempt, refresh string, fresh bool, argc int) int {
 	st.Usage[acct] = st.Usage[acct] + 1 // normalized by choose
 	st.Affinity[c.Key] = acct
-	if err := saveState(p.State, st); err != nil {
+	if err := s.save(st, cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "nlmx: save state: %v\n", err)
 		return 1
 	}
-	logMemo(p.LogDir, root, c.Account, c.Source, attempts, refresh, true, argc)
+	logMemo(p.LogDir, root, c.Account, c.Source, attempts, refresh, true, fresh, argc)
 	return 0
 }
 
@@ -344,77 +355,10 @@ func newState(accounts []string) state {
 	return st
 }
 
-func loadState(path string, accounts []string) state {
-	st := newState(accounts)
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return st
-	}
-	if err := json.Unmarshal(data, &st); err != nil {
-		return newState(accounts)
-	}
-	if st.Affinity == nil {
-		st.Affinity = map[string]string{}
-	}
-	if st.Usage == nil {
-		st.Usage = map[string]int{}
-	}
-	for _, a := range accounts {
-		if _, ok := st.Usage[a]; !ok {
-			st.Usage[a] = 0
-		}
-	}
-	return st
-}
-
-func saveState(path string, st state) error {
-	data, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, append(data, '\n'))
-}
-
-func saveStateQuiet(path string, st state) {
-	if err := saveState(path, st); err != nil {
+func saveStateQuiet(s *store, st state, cfg repoConfig) {
+	if err := s.save(st, cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "nlmx: save state: %v\n", err)
 	}
-}
-
-func loadRepoConfig(path string, accounts []string, def string, create bool) (repoConfig, bool, error) {
-	cfg := repoConfig{Default: def, Repos: map[string]string{}, Extra: map[string]json.RawMessage{}}
-	data, err := os.ReadFile(path)
-	changed := err != nil
-	if err == nil {
-		if err := json.Unmarshal(data, &cfg); err != nil {
-			cfg = repoConfig{Repos: map[string]string{}, Extra: map[string]json.RawMessage{}}
-			changed = true
-		}
-	}
-	set := map[string]bool{}
-	for _, a := range accounts {
-		set[a] = true
-	}
-	if !set[cfg.Default] {
-		cfg.Default = def
-		changed = true
-	}
-	if cfg.Repos == nil {
-		cfg.Repos = map[string]string{}
-		changed = true
-	}
-	if create && changed {
-		return cfg, changed, saveRepoConfig(path, cfg)
-	}
-	return cfg, changed, nil
-}
-
-func saveRepoConfig(path string, cfg repoConfig) error {
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, append(data, '\n'))
 }
 
 func writeFileAtomic(path string, data []byte) error {
@@ -623,8 +567,13 @@ func childBinary() string {
 	return "nlm"
 }
 
-func childArgs(args []string) []string {
+func childArgs(args []string, fresh bool) []string {
 	out := append([]string{}, args...)
+	if fresh && len(out) >= 3 && out[0] == "chat" && isUUID(out[2]) {
+		// nlmx-new never continues a saved conversation: drop the
+		// "<notebook-id> <conversation-id>" continuation operand.
+		out = append(out[:2], out[3:]...)
+	}
 	if len(out) == 0 || out[0] != "generate-chat" {
 		return out
 	}
@@ -636,29 +585,40 @@ func childArgs(args []string) []string {
 	return append(out, "--web")
 }
 
-func childEnv(creds nlmauth.Credentials) []string {
+// isUUID matches the conversation ids nlm accepts as `chat` operands.
+func isUUID(s string) bool {
+	return len(s) == 36 && strings.Count(s, "-") == 4
+}
+
+func childEnv(creds nlmauth.Credentials, fresh bool) []string {
 	replace := map[string]bool{
 		"NLM_AUTH_TOKEN": true,
 		"NLM_COOKIES":    true,
 		"NLM_AUTHUSER":   true,
+		"NLMX_MODE":      true,
 	}
-	env := make([]string, 0, len(os.Environ())+3)
+	env := make([]string, 0, len(os.Environ())+4)
 	for _, kv := range os.Environ() {
 		name, _, _ := strings.Cut(kv, "=")
 		if !replace[name] {
 			env = append(env, kv)
 		}
 	}
+	mode := "reuse"
+	if fresh {
+		mode = "new"
+	}
 	return append(env,
 		"NLM_AUTH_TOKEN="+creds.AuthToken,
 		"NLM_COOKIES="+creds.Cookies,
 		"NLM_AUTHUSER="+creds.AuthUser,
+		"NLMX_MODE="+mode,
 	)
 }
 
-func runChild(bin string, args []string, creds nlmauth.Credentials, account string) (int, string) {
-	cmd := exec.Command(bin, childArgs(args)...)
-	cmd.Env = childEnv(creds)
+func runChild(bin string, args []string, creds nlmauth.Credentials, account string, fresh bool) (int, string) {
+	cmd := exec.Command(bin, childArgs(args, fresh)...)
+	cmd.Env = childEnv(creds, fresh)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = io.MultiWriter(os.Stdout, &stdout)
 	cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
@@ -756,8 +716,12 @@ func dash(s string) string {
 	return s
 }
 
-func logMemo(logDir, root, account, source string, attempts []attempt, refresh string, ok bool, argc int) {
+func logMemo(logDir, root, account, source string, attempts []attempt, refresh string, ok bool, fresh bool, argc int) {
 	now := time.Now()
+	mode := "reuse"
+	if fresh {
+		mode = "new"
+	}
 	trial := []string{}
 	for _, a := range attempts {
 		trial = append(trial, attemptLabel(a))
@@ -770,9 +734,9 @@ func logMemo(logDir, root, account, source string, attempts []attempt, refresh s
 	if ok {
 		result = "ok"
 	}
-	line := fmt.Sprintf("- %s repo=%s root=%s account=%s source=%s argc=%d attempts=[%s] refresh=%s result=%s\n",
+	line := fmt.Sprintf("- %s repo=%s root=%s account=%s source=%s mode=%s argc=%d attempts=[%s] refresh=%s result=%s\n",
 		now.Format("2006-01-02T15:04:05-07:00"), filepath.Base(root), root, account,
-		source, argc, trials, refresh, result)
+		source, mode, argc, trials, refresh, result)
 	if err := os.MkdirAll(logDir, 0700); err != nil {
 		return
 	}
@@ -787,11 +751,6 @@ func logMemo(logDir, root, account, source string, attempts []attempt, refresh s
 
 func cmdAccount(rest []string, p paths, cwd string, accounts []string, accountSet map[string]bool) int {
 	root := repoRoot(cwd)
-	cfg, _, err := loadRepoConfig(p.RepoJSON, accounts, defaultAccount(accounts), false)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "nlmx: repo config: %v\n", err)
-		return 1
-	}
 	action := "show"
 	if len(rest) > 0 {
 		action = rest[0]
@@ -801,8 +760,27 @@ func cmdAccount(rest []string, p paths, cwd string, accounts []string, accountSe
 		return 2
 	}
 	switch action {
+	case "show", "list", "set", "reset", "default":
+	default:
+		return usageErr("[show|set <name>|reset|list|default <name>]")
+	}
+	if action == "set" || action == "default" {
+		if len(rest) < 2 || !accountSet[rest[1]] {
+			return usageErr(action + " <" + strings.Join(accounts, "|") + ">")
+		}
+	}
+	// show/list are read-only: they must not create the database or rewrite
+	// anything, so they read the legacy JSONs when the DB does not exist yet.
+	s, st, cfg, err := openState(p, accounts, action != "show" && action != "list")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "nlmx: state: %v\n", err)
+		return 1
+	}
+	if s != nil {
+		defer s.Close()
+	}
+	switch action {
 	case "show":
-		st := loadState(p.State, accounts)
 		preview := cloneRepoConfig(cfg)
 		previewState := cloneState(st)
 		preferred := preferredOverride(accountSet)
@@ -822,20 +800,17 @@ func cmdAccount(rest []string, p paths, cwd string, accounts []string, accountSe
 		fmt.Printf("usage: %s\n", strings.Join(usage, " "))
 		return 0
 	case "set":
-		if len(rest) < 2 || !accountSet[rest[1]] {
-			return usageErr("set <" + strings.Join(accounts, "|") + ">")
-		}
 		cfg.Repos[root] = rest[1]
-		if err := saveRepoConfig(p.RepoJSON, cfg); err != nil {
-			fmt.Fprintf(os.Stderr, "nlmx: save repo config: %v\n", err)
+		if err := s.save(st, cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "nlmx: save state: %v\n", err)
 			return 1
 		}
 		fmt.Printf("%s: %s\n", root, rest[1])
 		return 0
 	case "reset":
 		delete(cfg.Repos, root)
-		if err := saveRepoConfig(p.RepoJSON, cfg); err != nil {
-			fmt.Fprintf(os.Stderr, "nlmx: save repo config: %v\n", err)
+		if err := s.save(st, cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "nlmx: save state: %v\n", err)
 			return 1
 		}
 		fmt.Printf("%s: reset (default=%s)\n", root, cfg.Default)
@@ -852,19 +827,15 @@ func cmdAccount(rest []string, p paths, cwd string, accounts []string, accountSe
 		}
 		return 0
 	case "default":
-		if len(rest) < 2 || !accountSet[rest[1]] {
-			return usageErr("default <" + strings.Join(accounts, "|") + ">")
-		}
 		cfg.Default = rest[1]
-		if err := saveRepoConfig(p.RepoJSON, cfg); err != nil {
-			fmt.Fprintf(os.Stderr, "nlmx: save repo config: %v\n", err)
+		if err := s.save(st, cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "nlmx: save state: %v\n", err)
 			return 1
 		}
 		fmt.Printf("default: %s\n", rest[1])
 		return 0
-	default:
-		return usageErr("[show|set <name>|reset|list|default <name>]")
 	}
+	return 2
 }
 
 func cmdLog(rest []string, logDir string) int {
