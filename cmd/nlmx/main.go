@@ -131,6 +131,32 @@ func newMode(argv0 string, args []string) (bool, []string) {
 	return fresh, args
 }
 
+func usageText(fresh bool) string {
+	mode := "reuse"
+	if fresh {
+		mode = "new"
+	}
+	return fmt.Sprintf(`nlmx — multi-account NotebookLM wrapper (mode: %s)
+
+  nlmx <nlm args…>        reuse: saved conversations are continued
+  nlmx-new <nlm args…>    fresh: saved conversation ids are dropped
+                          (same as: nlmx --new <nlm args…>)
+
+  nlmx account [show|set <acct>|reset|list|default <acct>]
+  nlmx usage [--json] [--account <acct>]
+  nlmx log [N]
+  nlmx db [path|check|vacuum]
+
+State: ~/.nlm/nlmx.db (SQLite; NLMX_DB overrides)
+Other arguments pass through to the nlm binary. Full nlm help: nlm --help
+`, mode)
+}
+
+func printUsage(fresh bool) int {
+	fmt.Print(usageText(fresh))
+	return 0
+}
+
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
@@ -141,6 +167,12 @@ func run(args []string) int {
 }
 
 func runMode(args []string, fresh bool) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "help", "-h", "--help":
+			return printUsage(fresh)
+		}
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "nlmx: home directory: %v\n", err)

@@ -878,3 +878,30 @@ func TestIntegrationDBCommand(t *testing.T) {
 		t.Fatalf("db bogus = %d, want 2", rc)
 	}
 }
+
+func TestUsageTextMode(t *testing.T) {
+	reuse, fresh := usageText(false), usageText(true)
+	if !strings.Contains(reuse, "mode: reuse") || !strings.Contains(fresh, "mode: new") {
+		t.Fatalf("usageText modes = %q / %q", reuse, fresh)
+	}
+	for _, want := range []string{"nlmx-new", "nlmx db", "nlmx account", "NLMX_DB"} {
+		if !strings.Contains(reuse, want) {
+			t.Fatalf("usageText missing %q:\n%s", want, reuse)
+		}
+	}
+}
+
+func TestIntegrationHelpDoesNotTouchState(t *testing.T) {
+	home, childLog := setupHarness(t, recordChild)
+	for _, args := range [][]string{{"help"}, {"--help"}, {"-h"}} {
+		if rc := run(args); rc != 0 {
+			t.Fatalf("run(%v) = %d, want 0", args, rc)
+		}
+	}
+	if _, err := os.Stat(pathsFor(home).DB); !os.IsNotExist(err) {
+		t.Fatalf("help created the database: %v", err)
+	}
+	if _, err := os.Stat(childLog); !os.IsNotExist(err) {
+		t.Fatalf("help ran the child binary: %v", err)
+	}
+}
