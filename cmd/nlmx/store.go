@@ -23,12 +23,15 @@ import (
 //	repo       repository path -> account
 //	affinity   topic key -> account
 //	usage      account -> successful runs
+//	chat       conversation cache from ~/.nlm/chat-*.json (db import)
+//	log        memo lines from ~/.nlm/logs/*.md (db import)
 //
 // The legacy files (~/.nlm/affinity.json, ~/.config/gx/repo-accounts.json)
 // are imported once (PRAGMA user_version 0 -> 1) and then left untouched.
 // They are never written again; deleting the DB re-imports them.
+// Schema 2 adds chat/log; `nlmx db import` fills them from the loose files.
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -50,6 +53,35 @@ CREATE TABLE IF NOT EXISTS usage (
 	count      INTEGER NOT NULL DEFAULT 0,
 	updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS chat (
+	conversation_id TEXT PRIMARY KEY,
+	notebook_id     TEXT NOT NULL,
+	status          TEXT,
+	created_at      TEXT,
+	updated_at      TEXT,
+	messages        TEXT NOT NULL,
+	source_path     TEXT NOT NULL,
+	bytes           INTEGER NOT NULL DEFAULT 0,
+	imported_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_notebook ON chat(notebook_id);
+CREATE TABLE IF NOT EXISTS log (
+	id          INTEGER PRIMARY KEY AUTOINCREMENT,
+	day         TEXT NOT NULL,
+	ts          TEXT NOT NULL,
+	repo        TEXT,
+	root        TEXT,
+	account     TEXT,
+	source      TEXT,
+	argc        INTEGER NOT NULL DEFAULT 0,
+	attempts    TEXT,
+	refresh     TEXT,
+	result      TEXT,
+	line        TEXT NOT NULL,
+	imported_at INTEGER NOT NULL,
+	UNIQUE(day, line)
+);
+CREATE INDEX IF NOT EXISTS log_ts ON log(ts);
 `
 
 type store struct {
@@ -380,9 +412,9 @@ func cmdDB(rest []string, p paths, accounts []string) int {
 	case "path":
 		fmt.Println(p.DB)
 		return 0
-	case "show", "check", "vacuum":
+	case "show", "check", "vacuum", "import", "html":
 	default:
-		fmt.Fprintln(os.Stderr, "usage: nlmx db [path|check|vacuum]")
+		fmt.Fprintln(os.Stderr, "usage: nlmx db [path|check|vacuum|import|html]")
 		return 2
 	}
 
@@ -392,6 +424,12 @@ func cmdDB(rest []string, p paths, accounts []string) int {
 		return 1
 	}
 	defer s.Close()
+	switch action {
+	case "import":
+		return cmdDBImport(s, p.NlmDir)
+	case "html":
+		return cmdDBHTML(s, p, rest[1:])
+	}
 	if action == "vacuum" {
 		if _, err := s.db.Exec("VACUUM"); err != nil {
 			fmt.Fprintf(os.Stderr, "nlmx: vacuum: %v\n", err)

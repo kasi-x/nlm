@@ -99,6 +99,7 @@ type choice struct {
 
 type paths struct {
 	DB          string
+	NlmDir      string
 	LegacyState string
 	LegacyRepo  string
 	LogDir      string
@@ -113,6 +114,7 @@ func pathsFor(home string) paths {
 	}
 	return paths{
 		DB:          db,
+		NlmDir:      nlmDir,
 		LegacyState: filepath.Join(nlmDir, "affinity.json"),
 		LegacyRepo:  filepath.Join(home, ".config", "gx", "repo-accounts.json"),
 		LogDir:      filepath.Join(nlmDir, "logs"),
@@ -146,6 +148,8 @@ func usageText(fresh bool) string {
   nlmx usage [--json] [--account <acct>]
   nlmx log [N]
   nlmx db [path|check|vacuum]
+  nlmx db import            import ~/.nlm chat-*.json and logs/*.md
+  nlmx db html [--out FILE] [--open]   render the database as HTML
 
 State: ~/.nlm/nlmx.db (SQLite; NLMX_DB overrides)
 Other arguments pass through to the nlm binary. Full nlm help: nlm --help
