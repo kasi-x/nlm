@@ -151,8 +151,8 @@ func usageText(fresh bool) string {
   nlmx db import            import ~/.nlm chat-*.json and logs/*.md
   nlmx db html [--out FILE] [--open]   render the database as HTML
 
-research is queued per account inside nlm (NLMX_RESEARCH_LIMIT, default 1) and
-runs fast unless --mode is given.
+research is queued per account inside nlm (NLMX_RESEARCH_LIMIT, default 1);
+nlm's default mode (deep) is unchanged.
 
 State: ~/.nlm/nlmx.db (SQLite; NLMX_DB overrides)
 Other arguments pass through to the nlm binary. Full nlm help: nlm --help
@@ -631,9 +631,6 @@ func childArgs(args []string, fresh bool) []string {
 		// "<notebook-id> <conversation-id>" continuation operand.
 		out = append(out[:2], out[3:]...)
 	}
-	if isResearchArgs(out) && !hasModeFlag(out) {
-		out = append(out, "--mode=fast")
-	}
 	if len(out) == 0 || out[0] != "generate-chat" {
 		return out
 	}
@@ -935,25 +932,4 @@ func cmdLog(rest []string, logDir string) int {
 		fmt.Println(found[i])
 	}
 	return 0
-}
-
-// isResearchArgs reports whether the first positional argument is the
-// research command.
-func isResearchArgs(args []string) bool {
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "-") {
-			continue
-		}
-		return arg == "research"
-	}
-	return false
-}
-
-func hasModeFlag(args []string) bool {
-	for _, arg := range args {
-		if arg == "--mode" || strings.HasPrefix(arg, "--mode=") {
-			return true
-		}
-	}
-	return false
 }
