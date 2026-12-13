@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestImportNlmFilesAndHTML(t *testing.T) {
@@ -67,6 +68,56 @@ func TestImportNlmFilesAndHTML(t *testing.T) {
 	}
 	for _, want := range []string{"conv1", "saitama", "<td>ok</td>", "hello", "hi"} {
 		if !strings.Contains(string(page), want) {
+			t.Fatalf("html missing %q", want)
+		}
+	}
+}
+
+func TestRecordRunLinksChatsToProject(t *testing.T) {
+	home := t.TempDir()
+	p := pathsFor(home)
+	s, _, _, err := openState(p, []string{"saitama"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	writeFile(t, filepath.Join(p.NlmDir, "chat-nb9-conv9.json"),
+		`{"notebook_id":"nb9","conversation_id":"conv9","status":"complete",
+		  "created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T00:10:00Z",
+		  "messages":[{"role":"user","content":"hi"}]}`, 0600)
+
+	started := time.Now()
+	for range 2 {
+		if err := recordRun(s, p, "/work/dotfiles", "/work/dotfiles", "saitama",
+			"affinity", "reuse", []string{"chat", "nb9"}, started, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var result string
+	if err := s.db.QueryRow(`SELECT result FROM run WHERE repo = 'dotfiles'`).Scan(&result); err != nil {
+		t.Fatal(err)
+	}
+	if result != "ok" {
+		t.Fatalf("run result = %q", result)
+	}
+	var runs int
+	if err := s.db.QueryRow(`SELECT runs FROM chat_project
+		WHERE conversation_id = 'conv9' AND repo = 'dotfiles'`).Scan(&runs); err != nil {
+		t.Fatal(err)
+	}
+	if runs != 2 {
+		t.Fatalf("chat_project runs = %d", runs)
+	}
+
+	out := filepath.Join(home, "view.html")
+	if rc := cmdDBHTML(s, p, []string{"--out", out}); rc != 0 {
+		t.Fatalf("cmdDBHTML = %d", rc)
+	}
+	page := readFile(t, out)
+	for _, want := range []string{"dotfiles", "conv9", "dotfiles×2"} {
+		if !strings.Contains(page, want) {
 			t.Fatalf("html missing %q", want)
 		}
 	}

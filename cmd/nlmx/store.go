@@ -31,8 +31,10 @@ import (
 // They are never written again; deleting the DB re-imports them.
 // Schema 2 adds chat/log; `nlmx db import` fills them from the loose files.
 // Schema 3 adds the per-file import watermark so repeated imports skip files.
+// Schema 4 adds run history and the conversation -> project (repo) links that
+// make past chats reusable from the project that produced them.
 
-const schemaVersion = 3
+const schemaVersion = 4
 
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -88,6 +90,29 @@ CREATE TABLE IF NOT EXISTS file (
 	mtime       INTEGER NOT NULL,
 	size        INTEGER NOT NULL,
 	imported_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	repo       TEXT NOT NULL,
+	root       TEXT NOT NULL,
+	account    TEXT,
+	source     TEXT,
+	mode       TEXT NOT NULL,
+	args       TEXT NOT NULL,
+	started_at TEXT NOT NULL,
+	result     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS run_repo ON run(repo, id);
+CREATE TABLE IF NOT EXISTS chat_project (
+	conversation_id TEXT NOT NULL,
+	notebook_id     TEXT NOT NULL,
+	repo            TEXT NOT NULL,
+	root            TEXT NOT NULL,
+	account         TEXT,
+	first_seen      INTEGER NOT NULL,
+	last_seen       INTEGER NOT NULL,
+	runs            INTEGER NOT NULL DEFAULT 1,
+	PRIMARY KEY (conversation_id, repo)
 );
 `
 
@@ -463,6 +488,15 @@ func cmdDB(rest []string, p paths, accounts []string) int {
 	for _, a := range accounts {
 		usage = append(usage, fmt.Sprintf("%s=%d", a, st.Usage[a]))
 	}
+	counts := make(map[string]int)
+	for _, table := range []string{"chat", "log", "run", "chat_project"} {
+		var n int
+		if err := s.db.QueryRow("SELECT count(*) FROM " + table).Scan(&n); err != nil {
+			fmt.Fprintf(os.Stderr, "nlmx: db: %v\n", err)
+			return 1
+		}
+		counts[table] = n
+	}
 	fmt.Printf("path: %s\n", p.DB)
 	fmt.Printf("size: %d\n", info.Size())
 	fmt.Printf("schema: %d\n", schemaVersion)
@@ -470,5 +504,9 @@ func cmdDB(rest []string, p paths, accounts []string) int {
 	fmt.Printf("repos: %d\n", len(cfg.Repos))
 	fmt.Printf("affinity: %d\n", len(st.Affinity))
 	fmt.Printf("usage: %s\n", strings.Join(usage, " "))
+	fmt.Printf("chats: %d\n", counts["chat"])
+	fmt.Printf("logs: %d\n", counts["log"])
+	fmt.Printf("runs: %d\n", counts["run"])
+	fmt.Printf("projects: %d\n", counts["chat_project"])
 	return 0
 }

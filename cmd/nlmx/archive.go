@@ -130,21 +130,35 @@ func importChatFile(s *store, path string, st *importStats) error {
 		st.Skipped++
 		return nil
 	}
+	switch status, err := upsertChat(s, &chat, path, len(data)); {
+	case err != nil:
+		return err
+	case status == "new":
+		st.Chats++
+	case status == "updated":
+		st.Updated++
+	default:
+		st.Skipped++
+	}
+	return nil
+}
+
+// upsertChat stores a conversation cache entry, keeping the newest copy. The
+// status is "new", "updated" or "skipped" (an older or identical copy).
+func upsertChat(s *store, chat *localChat, path string, size int) (string, error) {
 	if len(chat.Messages) == 0 {
 		chat.Messages = json.RawMessage("[]")
 	}
-
 	var existing string
-	err = s.db.QueryRow(`SELECT updated_at FROM chat WHERE conversation_id = ?`,
+	err := s.db.QueryRow(`SELECT updated_at FROM chat WHERE conversation_id = ?`,
 		chat.ConversationID).Scan(&existing)
 	switch {
 	case err == nil:
 		if existing >= chat.UpdatedAt {
-			st.Skipped++
-			return nil
+			return "skipped", nil
 		}
 	case err != sql.ErrNoRows:
-		return err
+		return "", err
 	}
 	_, err = s.db.Exec(`INSERT INTO chat
 		(conversation_id, notebook_id, status, created_at, updated_at, messages, source_path, bytes, imported_at)
@@ -159,16 +173,99 @@ func importChatFile(s *store, path string, st *importStats) error {
 			bytes = excluded.bytes,
 			imported_at = excluded.imported_at`,
 		chat.ConversationID, chat.NotebookID, chat.Status, chat.CreatedAt, chat.UpdatedAt,
-		string(chat.Messages), path, len(data), time.Now().Unix())
+		string(chat.Messages), path, size, time.Now().Unix())
 	if err != nil {
-		return err
+		return "", err
 	}
 	if existing == "" {
-		st.Chats++
-	} else {
-		st.Updated++
+		return "new", nil
 	}
-	return nil
+	return "updated", nil
+}
+
+// recordRun stores one wrapper invocation and links the conversations that the
+// child wrote during it to the repository that issued the call, so a project
+// can list the chats it produced.
+func recordRun(s *store, p paths, cwd, root, account, source, mode string, args []string, started time.Time, ok bool) error {
+	result := "fail"
+	if ok {
+		result = "ok"
+	}
+	repo := filepath.Base(root)
+	if root == "" || root == "-" || repo == "." || repo == string(filepath.Separator) {
+		repo = filepath.Base(cwd)
+	}
+	if _, err := s.db.Exec(`INSERT INTO run
+		(repo, root, account, source, mode, args, started_at, result)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		repo, root, account, source, mode, truncate(strings.Join(args, " "), 500),
+		started.Format(time.RFC3339), result); err != nil {
+		return err
+	}
+	_, err := linkChatsSince(s, p.NlmDir, repo, root, account, started)
+	return err
+}
+
+// linkChatsSince associates chat files written since started with repo. The
+// child writes its cache after answering, so a time window is enough and no
+// protocol change is needed.
+func linkChatsSince(s *store, nlmDir, repo, root, account string, started time.Time) (int, error) {
+	entries, err := os.ReadDir(nlmDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	cutoff := started.Add(-2 * time.Second).Unix()
+	linked := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, "chat-") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || info.ModTime().Unix() < cutoff {
+			continue
+		}
+		path := filepath.Join(nlmDir, name)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var chat localChat
+		if json.Unmarshal(data, &chat) != nil || chat.ConversationID == "" {
+			continue
+		}
+		if _, err := upsertChat(s, &chat, path, len(data)); err != nil {
+			return linked, err
+		}
+		now := time.Now().Unix()
+		if _, err := s.db.Exec(`INSERT INTO chat_project
+			(conversation_id, notebook_id, repo, root, account, first_seen, last_seen, runs)
+			VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+			ON CONFLICT(conversation_id, repo) DO UPDATE SET
+				notebook_id = excluded.notebook_id,
+				root = excluded.root,
+				account = excluded.account,
+				last_seen = excluded.last_seen,
+				runs = chat_project.runs + 1`,
+			chat.ConversationID, chat.NotebookID, repo, root, account, now, now); err != nil {
+			return linked, err
+		}
+		if err := s.markImported(path, info.ModTime().UnixNano(), info.Size()); err != nil {
+			return linked, err
+		}
+		linked++
+	}
+	return linked, nil
+}
+
+func truncate(text string, max int) string {
+	if len(text) <= max {
+		return text
+	}
+	return text[:max] + "…"
 }
 
 func importLogFile(s *store, path string, st *importStats) error {
@@ -219,7 +316,12 @@ type htmlMessage struct {
 type htmlChat struct {
 	Notebook, Conversation, Status, Updated, Source string
 	Messages                                        []htmlMessage
+	Projects                                        []string
 	Count, Bytes                                    int
+}
+type htmlProject struct {
+	Repo, Root, Account, Last string
+	Conversations, Runs       int
 }
 type htmlLog struct {
 	Day, TS, Repo, Account, Source, Attempts, Result string
@@ -236,6 +338,7 @@ type htmlView struct {
 	Affinity  []htmlAffinity
 	Usage     []htmlUsage
 	Chats     []htmlChat
+	Projects  []htmlProject
 	Logs      []htmlLog
 }
 
@@ -387,6 +490,43 @@ func loadHTMLView(s *store, p paths) (htmlView, error) {
 		rows.Close()
 	}
 
+	projectsByConv := map[string][]string{}
+	rows, err = s.db.Query(`SELECT conversation_id, repo, runs FROM chat_project
+		ORDER BY last_seen DESC`)
+	if err != nil {
+		return view, err
+	}
+	for rows.Next() {
+		var conv, repo string
+		var runs int
+		if err := rows.Scan(&conv, &repo, &runs); err != nil {
+			rows.Close()
+			return view, err
+		}
+		projectsByConv[conv] = append(projectsByConv[conv], fmt.Sprintf("%s×%d", repo, runs))
+	}
+	rows.Close()
+	for i := range view.Chats {
+		view.Chats[i].Projects = projectsByConv[view.Chats[i].Conversation]
+	}
+
+	rows, err = s.db.Query(`SELECT repo, root, account, count(*), sum(runs), max(last_seen)
+		FROM chat_project GROUP BY repo, root ORDER BY 6 DESC`)
+	if err != nil {
+		return view, err
+	}
+	for rows.Next() {
+		var pr htmlProject
+		var last int64
+		if err := rows.Scan(&pr.Repo, &pr.Root, &pr.Account, &pr.Conversations, &pr.Runs, &last); err != nil {
+			rows.Close()
+			return view, err
+		}
+		pr.Last = time.Unix(last, 0).Format("2006-01-02 15:04")
+		view.Projects = append(view.Projects, pr)
+	}
+	rows.Close()
+
 	rows, err = s.db.Query(`SELECT day, ts, repo, account, source, argc, attempts, result
 		FROM log ORDER BY ts DESC`)
 	if err != nil {
@@ -469,12 +609,18 @@ input.filter { padding: .3rem .5rem; width: 22rem; margin-bottom: .5rem; }
 </table>
 </details>
 
+<h2>Projects ({{len .Projects}})</h2>
+<table>
+<tr><th>repo</th><th>root</th><th>account</th><th class="num">chats</th><th class="num">runs</th><th>last</th></tr>
+{{range .Projects}}<tr><td>{{.Repo}}</td><td>{{.Root}}</td><td>{{.Account}}</td><td class="num">{{.Conversations}}</td><td class="num">{{.Runs}}</td><td>{{.Last}}</td></tr>{{end}}
+</table>
+
 <h2>Chats ({{len .Chats}})</h2>
 <input class="filter" data-filter="chats" placeholder="filter chats: notebook, conversation, status, text">
 <div id="chats">
 {{range .Chats}}<details class="row">
 <summary><span class="badge">{{if eq .Status "complete"}}<span class="ok">complete</span>{{else}}{{.Status}}{{end}}</span>
- {{.Updated}} · {{.Notebook}} / {{.Conversation}} · {{.Count}} messages · {{.Bytes}} bytes</summary>
+ {{.Updated}} · {{.Notebook}} / {{.Conversation}} · {{.Count}} messages · {{.Bytes}} bytes{{range .Projects}} · <span class="badge">{{.}}</span>{{end}}</summary>
 {{range .Messages}}<pre><span class="role">{{.Role}}</span>: {{.Content}}</pre>{{end}}
 <p class="muted">source: {{.Source}}</p>
 </details>{{end}}

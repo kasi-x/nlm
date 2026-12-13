@@ -230,6 +230,7 @@ func runMode(args []string, fresh bool) int {
 		return 1
 	}
 	defer s.Close()
+	started := time.Now()
 	preferred := preferredOverride(accountSet)
 	c := choose(&st, cwd, args, &cfg, root, accounts, accountSet, preferred)
 
@@ -274,11 +275,13 @@ func runMode(args []string, fresh bool) int {
 		attempts = append(attempts, attempt{Account: cand, RC: rc, Class: cl})
 		switch {
 		case rc == 0:
+			recordRunQuiet(s, p, cwd, root, cand, c.Source, modeName(fresh), args, started, true)
 			return finishSuccess(s, p, st, cfg, c, root, cand, attempts, "-", fresh, len(args))
 		case cl == "":
 			fmt.Fprintf(os.Stderr, "nlmx: %s: unclassified error rc=%d\n", cand, rc)
 			saveStateQuiet(s, st, cfg)
 			logMemo(p.LogDir, root, c.Account, c.Source, attempts, "-", false, fresh, len(args))
+			recordRunQuiet(s, p, cwd, root, cand, c.Source, modeName(fresh), args, started, false)
 			return rc
 		}
 	}
@@ -304,6 +307,7 @@ func runMode(args []string, fresh bool) int {
 				}
 				attempts = append(attempts, attempt{Account: c.Account, RC: rc, Class: cl})
 				if rc == 0 {
+					recordRunQuiet(s, p, cwd, root, c.Account, c.Source, modeName(fresh), args, started, true)
 					return finishSuccess(s, p, st, cfg, c, root, c.Account, attempts, refresh, fresh, len(args))
 				}
 			}
@@ -311,7 +315,21 @@ func runMode(args []string, fresh bool) int {
 	}
 	saveStateQuiet(s, st, cfg)
 	logMemo(p.LogDir, root, c.Account, c.Source, attempts, refresh, false, fresh, len(args))
+	recordRunQuiet(s, p, cwd, root, c.Account, c.Source, modeName(fresh), args, started, false)
 	return 1
+}
+
+func modeName(fresh bool) string {
+	if fresh {
+		return "new"
+	}
+	return "reuse"
+}
+
+func recordRunQuiet(s *store, p paths, cwd, root, account, source, mode string, args []string, started time.Time, ok bool) {
+	if err := recordRun(s, p, cwd, root, account, source, mode, args, started, ok); err != nil {
+		fmt.Fprintf(os.Stderr, "nlmx: record run: %v\n", err)
+	}
 }
 
 func finishSuccess(s *store, p paths, st state, cfg repoConfig, c choice, root, acct string, attempts []attempt, refresh string, fresh bool, argc int) int {
