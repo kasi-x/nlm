@@ -53,7 +53,7 @@ func TestImportNlmFilesAndHTML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Chats != 0 || st.Updated != 0 || st.Logs != 0 {
+	if st.Files != 0 || st.Chats != 0 || st.Updated != 0 || st.Logs != 0 {
 		t.Fatalf("second import stats = %+v", st)
 	}
 

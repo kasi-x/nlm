@@ -30,8 +30,9 @@ import (
 // are imported once (PRAGMA user_version 0 -> 1) and then left untouched.
 // They are never written again; deleting the DB re-imports them.
 // Schema 2 adds chat/log; `nlmx db import` fills them from the loose files.
+// Schema 3 adds the per-file import watermark so repeated imports skip files.
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -82,6 +83,12 @@ CREATE TABLE IF NOT EXISTS log (
 	UNIQUE(day, line)
 );
 CREATE INDEX IF NOT EXISTS log_ts ON log(ts);
+CREATE TABLE IF NOT EXISTS file (
+	path        TEXT PRIMARY KEY,
+	mtime       INTEGER NOT NULL,
+	size        INTEGER NOT NULL,
+	imported_at INTEGER NOT NULL
+);
 `
 
 type store struct {

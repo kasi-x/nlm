@@ -71,14 +71,52 @@ func importNlmFiles(s *store, nlmDir string) (importStats, error) {
 		case strings.HasSuffix(name, ".partial.jsonl"):
 			return nil
 		case strings.HasPrefix(name, "chat-") && strings.HasSuffix(name, ".json"):
-			st.Files++
-			return importChatFile(s, path, &st)
 		case strings.HasSuffix(name, ".md") && filepath.Base(filepath.Dir(path)) == "logs":
-			return importLogFile(s, path, &st)
+		default:
+			return nil
 		}
-		return nil
+		info, err := entry.Info()
+		if err != nil {
+			return nil
+		}
+		if unchanged, err := s.importedFile(path, info.ModTime().UnixNano(), info.Size()); err != nil {
+			return err
+		} else if unchanged {
+			return nil
+		}
+		st.Files++
+		if strings.HasPrefix(name, "chat-") {
+			err = importChatFile(s, path, &st)
+		} else {
+			err = importLogFile(s, path, &st)
+		}
+		if err != nil {
+			return err
+		}
+		return s.markImported(path, info.ModTime().UnixNano(), info.Size())
 	})
 	return st, err
+}
+
+// importedFile reports whether the file was already imported at this
+// modification time and size, which keeps repeated `db import` runs cheap.
+func (s *store) importedFile(path string, mtime, size int64) (bool, error) {
+	var haveMtime, haveSize int64
+	err := s.db.QueryRow(`SELECT mtime, size FROM file WHERE path = ?`, path).Scan(&haveMtime, &haveSize)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return haveMtime == mtime && haveSize == size, nil
+}
+
+func (s *store) markImported(path string, mtime, size int64) error {
+	_, err := s.db.Exec(`INSERT INTO file (path, mtime, size, imported_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime, size = excluded.size,
+			imported_at = excluded.imported_at`, path, mtime, size, time.Now().Unix())
+	return err
 }
 
 func importChatFile(s *store, path string, st *importStats) error {
@@ -202,6 +240,10 @@ type htmlView struct {
 }
 
 func cmdDBHTML(s *store, p paths, rest []string) int {
+	if _, err := importNlmFiles(s, p.NlmDir); err != nil {
+		fmt.Fprintf(os.Stderr, "nlmx: db html: import: %v\n", err)
+		return 1
+	}
 	out := filepath.Join(p.NlmDir, "nlmx.html")
 	open := false
 	for i := 0; i < len(rest); i++ {
