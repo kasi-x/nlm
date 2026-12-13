@@ -104,6 +104,7 @@ type paths struct {
 	LegacyRepo  string
 	LogDir      string
 	Accounts    string
+	StateDir    string
 }
 
 func pathsFor(home string) paths {
@@ -119,6 +120,7 @@ func pathsFor(home string) paths {
 		LegacyRepo:  filepath.Join(home, ".config", "gx", "repo-accounts.json"),
 		LogDir:      filepath.Join(nlmDir, "logs"),
 		Accounts:    filepath.Join(home, ".config", "gx", "accounts.json"),
+		StateDir:    filepath.Join(nlmDir, "state"),
 	}
 }
 
@@ -150,6 +152,8 @@ func usageText(fresh bool) string {
   nlmx db [path|check|vacuum]
   nlmx db import            import ~/.nlm chat-*.json and logs/*.md
   nlmx db html [--out FILE] [--open]   render the database as HTML
+
+Research runs are queued per account (NLMX_RESEARCH_LIMIT, default 1).
 
 State: ~/.nlm/nlmx.db (SQLite; NLMX_DB overrides)
 Other arguments pass through to the nlm binary. Full nlm help: nlm --help
@@ -267,7 +271,18 @@ func runMode(args []string, fresh bool) int {
 				continue
 			}
 		}
+		releaseResearch := func() {}
+		if isResearch(args) {
+			release, err := acquireResearchSlot(p.StateDir, cand, researchLimit())
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "nlmx: %s: research queue: %v\n", cand, err)
+				attempts = append(attempts, attempt{Account: cand, RC: 1})
+				continue
+			}
+			releaseResearch = release
+		}
 		rc, output := runChild(bin, args, creds, cand, fresh)
+		releaseResearch()
 		cl := ""
 		if rc != 0 {
 			cl = classify(rc, output)
@@ -299,8 +314,12 @@ func runMode(args []string, fresh bool) int {
 			creds, err := credentialsFor(c.Account)
 			if err != nil || creds.AuthToken == "" || creds.Cookies == "" {
 				attempts = append(attempts, attempt{Account: c.Account, RC: 3, Class: "auth"})
+			} else if release, err := researchSlotFor(p, c.Account, args); err != nil {
+				fmt.Fprintf(os.Stderr, "nlmx: %s: research queue: %v\n", c.Account, err)
+				attempts = append(attempts, attempt{Account: c.Account, RC: 1})
 			} else {
 				rc, output := runChild(bin, args, creds, c.Account, fresh)
+				release()
 				cl := ""
 				if rc != 0 {
 					cl = classify(rc, output)
