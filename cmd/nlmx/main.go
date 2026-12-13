@@ -652,14 +652,11 @@ func isUUID(s string) bool {
 
 func childEnv(creds nlmauth.Credentials, account string, fresh bool) []string {
 	replace := map[string]bool{
-		"NLM_AUTH_TOKEN": true,
-		"NLM_COOKIES":    true,
-		"NLM_AUTHUSER":   true,
-		"NLMX_MODE":      true,
 		"NLM_AUTH_TOKEN":         true,
 		"NLM_COOKIES":            true,
 		"NLM_AUTHUSER":           true,
 		"NLMX_MODE":              true,
+		"NLMX_RESEARCH_LOCK_KEY": true,
 	}
 	env := make([]string, 0, len(os.Environ())+5)
 	for _, kv := range os.Environ() {
