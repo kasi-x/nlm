@@ -167,6 +167,10 @@ func TestChildArgs(t *testing.T) {
 		{name: "fresh drops conversation operand", args: []string{"chat", "nb", conversation, "why"}, fresh: true, want: []string{"chat", "nb", "why"}},
 		{name: "fresh keeps prompt operand", args: []string{"chat", "nb", "why"}, fresh: true, want: []string{"chat", "nb", "why"}},
 		{name: "fresh leaves other commands alone", args: []string{"generate-chat", "nb", "why"}, fresh: true, want: []string{"generate-chat", "nb", "why", "--web"}},
+		{name: "research defaults to fast", args: []string{"research", "nb", "q"}, want: []string{"research", "nb", "q", "--mode=fast"}},
+		{name: "research keeps explicit deep", args: []string{"research", "--mode", "deep", "nb", "q"}, want: []string{"research", "--mode", "deep", "nb", "q"}},
+		{name: "research keeps explicit fast", args: []string{"research", "--mode=fast", "nb", "q"}, want: []string{"research", "--mode=fast", "nb", "q"}},
+		{name: "chat is not research", args: []string{"chat", "nb", "research"}, want: []string{"chat", "nb", "research"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

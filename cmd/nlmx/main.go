@@ -104,7 +104,6 @@ type paths struct {
 	LegacyRepo  string
 	LogDir      string
 	Accounts    string
-	StateDir    string
 }
 
 func pathsFor(home string) paths {
@@ -120,7 +119,6 @@ func pathsFor(home string) paths {
 		LegacyRepo:  filepath.Join(home, ".config", "gx", "repo-accounts.json"),
 		LogDir:      filepath.Join(nlmDir, "logs"),
 		Accounts:    filepath.Join(home, ".config", "gx", "accounts.json"),
-		StateDir:    filepath.Join(nlmDir, "state"),
 	}
 }
 
@@ -153,7 +151,8 @@ func usageText(fresh bool) string {
   nlmx db import            import ~/.nlm chat-*.json and logs/*.md
   nlmx db html [--out FILE] [--open]   render the database as HTML
 
-Research runs are queued per account (NLMX_RESEARCH_LIMIT, default 1).
+research is queued per account inside nlm (NLMX_RESEARCH_LIMIT, default 1) and
+runs fast unless --mode is given.
 
 State: ~/.nlm/nlmx.db (SQLite; NLMX_DB overrides)
 Other arguments pass through to the nlm binary. Full nlm help: nlm --help
@@ -271,18 +270,7 @@ func runMode(args []string, fresh bool) int {
 				continue
 			}
 		}
-		releaseResearch := func() {}
-		if isResearch(args) {
-			release, err := acquireResearchSlot(p.StateDir, cand, researchLimit())
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "nlmx: %s: research queue: %v\n", cand, err)
-				attempts = append(attempts, attempt{Account: cand, RC: 1})
-				continue
-			}
-			releaseResearch = release
-		}
 		rc, output := runChild(bin, args, creds, cand, fresh)
-		releaseResearch()
 		cl := ""
 		if rc != 0 {
 			cl = classify(rc, output)
@@ -314,12 +302,8 @@ func runMode(args []string, fresh bool) int {
 			creds, err := credentialsFor(c.Account)
 			if err != nil || creds.AuthToken == "" || creds.Cookies == "" {
 				attempts = append(attempts, attempt{Account: c.Account, RC: 3, Class: "auth"})
-			} else if release, err := researchSlotFor(p, c.Account, args); err != nil {
-				fmt.Fprintf(os.Stderr, "nlmx: %s: research queue: %v\n", c.Account, err)
-				attempts = append(attempts, attempt{Account: c.Account, RC: 1})
 			} else {
 				rc, output := runChild(bin, args, creds, c.Account, fresh)
-				release()
 				cl := ""
 				if rc != 0 {
 					cl = classify(rc, output)
@@ -647,6 +631,9 @@ func childArgs(args []string, fresh bool) []string {
 		// "<notebook-id> <conversation-id>" continuation operand.
 		out = append(out[:2], out[3:]...)
 	}
+	if isResearchArgs(out) && !hasModeFlag(out) {
+		out = append(out, "--mode=fast")
+	}
 	if len(out) == 0 || out[0] != "generate-chat" {
 		return out
 	}
@@ -663,14 +650,18 @@ func isUUID(s string) bool {
 	return len(s) == 36 && strings.Count(s, "-") == 4
 }
 
-func childEnv(creds nlmauth.Credentials, fresh bool) []string {
+func childEnv(creds nlmauth.Credentials, account string, fresh bool) []string {
 	replace := map[string]bool{
 		"NLM_AUTH_TOKEN": true,
 		"NLM_COOKIES":    true,
 		"NLM_AUTHUSER":   true,
 		"NLMX_MODE":      true,
+		"NLM_AUTH_TOKEN":         true,
+		"NLM_COOKIES":            true,
+		"NLM_AUTHUSER":           true,
+		"NLMX_MODE":              true,
 	}
-	env := make([]string, 0, len(os.Environ())+4)
+	env := make([]string, 0, len(os.Environ())+5)
 	for _, kv := range os.Environ() {
 		name, _, _ := strings.Cut(kv, "=")
 		if !replace[name] {
@@ -686,12 +677,13 @@ func childEnv(creds nlmauth.Credentials, fresh bool) []string {
 		"NLM_COOKIES="+creds.Cookies,
 		"NLM_AUTHUSER="+creds.AuthUser,
 		"NLMX_MODE="+mode,
+		"NLMX_RESEARCH_LOCK_KEY="+account,
 	)
 }
 
 func runChild(bin string, args []string, creds nlmauth.Credentials, account string, fresh bool) (int, string) {
 	cmd := exec.Command(bin, childArgs(args, fresh)...)
-	cmd.Env = childEnv(creds, fresh)
+	cmd.Env = childEnv(creds, account, fresh)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = io.MultiWriter(os.Stdout, &stdout)
 	cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
@@ -946,4 +938,25 @@ func cmdLog(rest []string, logDir string) int {
 		fmt.Println(found[i])
 	}
 	return 0
+}
+
+// isResearchArgs reports whether the first positional argument is the
+// research command.
+func isResearchArgs(args []string) bool {
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		return arg == "research"
+	}
+	return false
+}
+
+func hasModeFlag(args []string) bool {
+	for _, arg := range args {
+		if arg == "--mode" || strings.HasPrefix(arg, "--mode=") {
+			return true
+		}
+	}
+	return false
 }

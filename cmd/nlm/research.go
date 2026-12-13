@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tmc/nlm/internal/researchlock"
 	"github.com/tmc/nlm/notebooklm"
 )
 
@@ -50,13 +51,19 @@ func runResearch(c *notebooklm.Client, notebookID, query string, opts researchOp
 		mode = "deep"
 	}
 	switch mode {
-	case "fast":
-		return runFastResearch(c, notebookID, query, opts)
-	case "deep":
-		return runDeepResearch(c, notebookID, query, opts)
+	case "fast", "deep":
 	default:
 		return fmt.Errorf("--mode=%q: want fast or deep", opts.Mode)
 	}
+	release, err := researchlock.Acquire(researchlock.Key())
+	if err != nil {
+		return fmt.Errorf("research queue: %w", err)
+	}
+	defer release()
+	if mode == "fast" {
+		return runFastResearch(c, notebookID, query, opts)
+	}
+	return runDeepResearch(c, notebookID, query, opts)
 }
 
 func runFastResearch(c *notebooklm.Client, notebookID, query string, opts researchOptions) error {
